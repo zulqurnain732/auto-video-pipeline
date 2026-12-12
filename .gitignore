@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+work/
+output/*.mp4
+output/*.srt
+output/*.json
