@@ -1,0 +1,68 @@
+name: Automated 10-Minute Video Pipeline
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "input/script.txt"
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Run 30-second test sample instead of full 10-minute video"
+        type: boolean
+        default: true
+      tts_voice:
+        description: "Edge-TTS Voice ID (e.g., en-US-AndrewNeural, en-US-ChristopherNeural)"
+        type: string
+        default: "en-US-AndrewNeural"
+      visual_style:
+        description: "Master Visual Style Theme"
+        type: string
+        default: "cinematic documentary photography, 35mm lens, moody volumetric lighting, ultra-detailed, 8k, consistent color grading"
+
+jobs:
+  build-video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install FFmpeg and Subtitle Fonts
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation
+          ffmpeg -version
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Master Video Pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
+          TTS_VOICE: ${{ github.event.inputs.tts_voice || 'en-US-AndrewNeural' }}
+          VISUAL_STYLE: ${{ github.event.inputs.visual_style || 'cinematic documentary photography, 35mm lens, moody volumetric lighting, ultra-detailed, 8k, consistent color grading' }}
+        run: |
+          python pipeline.py
+
+      - name: Upload Rendered Video Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-video-${{ github.run_number }}
+          path: |
+            output/final_10min.mp4
+            output/subtitles.srt
+            output/scenes_manifest.json
+          retention-days: 7
+          if-no-files-found: error
