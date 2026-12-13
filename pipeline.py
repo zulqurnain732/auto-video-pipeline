@@ -9,17 +9,17 @@ import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List
+from urllib.parse import quote
 
 import edge_tts
-from google import genai
-from google.genai import types
+import requests
 from PIL import Image, ImageDraw
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 # ==============================================================================
 # CONFIGURATION & PATHS
 # ==============================================================================
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 TEST_MODE = os.environ.get("TEST_MODE", "false").strip().lower() == "true"
 TTS_VOICE = os.environ.get("TTS_VOICE", "en-US-AndrewNeural").strip()
 VISUAL_STYLE = os.environ.get(
@@ -48,6 +48,9 @@ SCENE_PAUSE_SEC = 0.35
 TTS_RATE = "+0%"
 TTS_PITCH = "+0Hz"
 TTS_VOLUME = "+0%"
+
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODEL = "llama-3.3-70b-versatile"
 
 
 # ==============================================================================
@@ -111,7 +114,6 @@ def split_text_for_subtitles(text: str, max_chars: int = 44) -> List[str]:
     if current:
         lines.append(" ".join(current))
 
-    # Group into 1-2 line subtitle cues
     cues: List[str] = []
     i = 0
     while i < len(lines):
@@ -125,7 +127,7 @@ def split_text_for_subtitles(text: str, max_chars: int = 44) -> List[str]:
 
 
 # ==============================================================================
-# STEP 1: GEMINI SCENE & CONSISTENCY PLANNER
+# STEP 1: GROQ SCENE & CONSISTENCY PLANNER (100% FREE TIER)
 # ==============================================================================
 @retry(
     stop=stop_after_attempt(5),
@@ -133,7 +135,7 @@ def split_text_for_subtitles(text: str, max_chars: int = 44) -> List[str]:
     retry=retry_if_exception_type(Exception),
     reraise=True,
 )
-def generate_scene_plan(client: genai.Client, raw_input: str) -> Dict[str, Any]:
+def generate_scene_plan(raw_input: str) -> Dict[str, Any]:
     if TEST_MODE:
         target_desc = "a 30-second test sample video"
         scene_count = "3 to 4 scenes"
@@ -175,23 +177,35 @@ STRICT REQUIREMENTS:
 }}
 """
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.7,
-        ),
-    )
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You output strictly valid JSON only. Never include markdown fences or extra commentary.",
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.7,
+        "response_format": {"type": "json_object"},
+    }
 
-    text = (response.text or "").strip()
-    # Strip accidental markdown fences if present
+    resp = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=120)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Groq API error {resp.status_code}: {resp.text}")
+
+    data = resp.json()
+    text = data["choices"][0]["message"]["content"].strip()
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
     plan = json.loads(text)
 
     if "scenes" not in plan or not plan["scenes"]:
-        raise ValueError("Gemini returned an empty scene list.")
+        raise ValueError("Groq returned an empty scene list.")
     return plan
 
 
@@ -255,7 +269,7 @@ async def build_all_audio(scenes: List[Dict[str, Any]]) -> None:
 
 
 # ==============================================================================
-# STEP 3: CONSISTENT VISUAL GENERATION (IMAGEN / GEMINI WITH FALLBACK)
+# STEP 3: CONSISTENT VISUAL GENERATION (POLLINATIONS.AI - 100% FREE)
 # ==============================================================================
 def create_fallback_image(out_path: Path, scene_id: int) -> None:
     img = Image.new("RGB", (VIDEO_WIDTH, VIDEO_HEIGHT), color=(14, 22, 34))
@@ -272,29 +286,29 @@ def create_fallback_image(out_path: Path, scene_id: int) -> None:
 
 @retry(
     stop=stop_after_attempt(4),
-    wait=wait_exponential(multiplier=2, min=4, max=45),
+    wait=wait_exponential(multiplier=2, min=3, max=30),
     retry=retry_if_exception_type(Exception),
     reraise=True,
 )
-def call_imagen_api(client: genai.Client, full_prompt: str) -> bytes:
-    result = client.models.generate_images(
-        model="imagen-3.0-generate-002",
-        prompt=full_prompt,
-        config=types.GenerateImagesConfig(
-            number_of_images=1,
-            aspect_ratio="16:9",
-            output_mime_type="image/png",
-        ),
+def fetch_pollinations_image(full_prompt: str, seed: int) -> bytes:
+    encoded = quote(full_prompt, safe="")
+    url = (
+        f"https://image.pollinations.ai/prompt/{encoded}"
+        f"?width=1280&height=720&nologo=true&enhance=false&seed={seed}&model=flux"
     )
-    if not result.generated_images:
-        raise RuntimeError("No image returned from Imagen API.")
-    return result.generated_images[0].image.image_bytes
+    resp = requests.get(
+        url,
+        headers={"User-Agent": "AutoVideoPipeline/1.0"},
+        timeout=90,
+    )
+    if resp.status_code != 200 or not resp.content:
+        raise RuntimeError(f"Pollinations HTTP {resp.status_code}")
+    return resp.content
 
 
-def build_all_images(
-    client: genai.Client, scenes: List[Dict[str, Any]], master_tokens: str
-) -> None:
+def build_all_images(scenes: List[Dict[str, Any]], master_tokens: str) -> None:
     print(f"[VISUALS] Generating locked-style 16:9 visuals for {len(scenes)} scenes...")
+    base_seed = 4200
     for scene in scenes:
         sid = scene["scene_id"]
         out_img = IMAGE_DIR / f"scene_{sid:03d}.png"
@@ -306,18 +320,17 @@ def build_all_images(
         scene["full_visual_prompt"] = full_prompt
 
         try:
-            img_bytes = call_imagen_api(client, full_prompt)
+            img_bytes = fetch_pollinations_image(full_prompt, seed=base_seed + sid)
             img = Image.open(BytesIO(img_bytes)).convert("RGB")
             img = img.resize((VIDEO_WIDTH, VIDEO_HEIGHT), Image.Resampling.LANCZOS)
             img.save(out_img, format="PNG")
             print(f"  - Scene {sid:03d}: generated AI image.")
         except Exception as exc:
-            print(f"  ! Scene {sid:03d}: Imagen API failed ({exc}). Falling back...")
+            print(f"  ! Scene {sid:03d}: image generation failed ({exc}). Falling back...")
             create_fallback_image(out_img, sid)
 
         scene["image_path"] = str(out_img)
-        # Small throttle to stay friendly with API rate limits
-        time.sleep(1.0)
+        time.sleep(1.5)
 
 
 # ==============================================================================
@@ -461,7 +474,6 @@ def assemble_final_video(clip_paths: List[Path]) -> None:
         desc="concat scene clips",
     )
 
-    # Escape path for FFmpeg subtitles filter
     srt_escaped = str(FINAL_SRT_PATH.resolve()).replace("\\", "/").replace(":", "\\:")
     sub_style = (
         "FontName=DejaVu Sans,"
@@ -511,8 +523,8 @@ def assemble_final_video(clip_paths: List[Path]) -> None:
 # MAIN PIPELINE ENTRYPOINT
 # ==============================================================================
 def main() -> None:
-    if not GEMINI_API_KEY:
-        print("ERROR: GEMINI_API_KEY environment variable is missing.", file=sys.stderr)
+    if not GROQ_API_KEY:
+        print("ERROR: GROQ_API_KEY environment variable is missing.", file=sys.stderr)
         sys.exit(1)
 
     if not INPUT_SCRIPT_PATH.exists():
@@ -525,13 +537,12 @@ def main() -> None:
         sys.exit(1)
 
     ensure_dirs()
-    client = genai.Client(api_key=GEMINI_API_KEY)
 
     mode_label = "30-SECOND TEST MODE" if TEST_MODE else "FULL 10-MINUTE MODE"
     print(f"=== STARTING AUTOMATED VIDEO PIPELINE ({mode_label}) ===")
 
     # 1. Plan scenes with locked visual tokens
-    plan = generate_scene_plan(client, raw_input)
+    plan = generate_scene_plan(raw_input)
     scenes = plan["scenes"]
     master_tokens = plan.get("master_visual_tokens", VISUAL_STYLE)
     print(f"[PLAN] Title: {plan.get('title', 'Untitled')} | Scenes: {len(scenes)}")
@@ -540,7 +551,7 @@ def main() -> None:
     asyncio.run(build_all_audio(scenes))
 
     # 3. Generate locked-style 16:9 visuals
-    build_all_images(client, scenes, master_tokens)
+    build_all_images(scenes, master_tokens)
 
     # 4. Generate exact synced subtitles
     build_subtitles(scenes)
