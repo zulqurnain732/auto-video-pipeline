@@ -49,7 +49,7 @@ jobs:
 
       - name: Run Master Video Pipeline
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
           TTS_VOICE: ${{ github.event.inputs.tts_voice || 'en-US-AndrewNeural' }}
           VISUAL_STYLE: ${{ github.event.inputs.visual_style || 'cinematic documentary photography, 35mm lens, moody volumetric lighting, ultra-detailed, 8k, consistent color grading' }}
